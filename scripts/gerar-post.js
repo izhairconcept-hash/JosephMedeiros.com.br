@@ -10,7 +10,7 @@ const SITEMAP_PATH = path.join(ROOT_DIR, "sitemap.xml");
 
 const SITE_URL = "https://www.josephmedeiros.com.br";
 const WHATSAPP_NUMBER = "5531996255116";
-const MODEL = "gemini-3.8-flash";
+const MODEL = "gemini-3.6-flash";
 
 /**
  * Sanitiza rigorosamente o slug para evitar path traversal e caracteres inválidos.
