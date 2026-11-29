@@ -10,7 +10,19 @@ const SITEMAP_PATH = path.join(ROOT_DIR, "sitemap.xml");
 
 const SITE_URL = "https://www.josephmedeiros.com.br";
 const WHATSAPP_NUMBER = "5531996255116";
-const MODEL = "gemini-3.6-flash";
+
+// Ordem de tentativa dos modelos em caso de pico de demanda (503) ou cota (429)
+const MODELS_FALLBACK = [
+  "gemini-3.6-flash",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash-lite"
+];
+const MAX_RETRIES_PER_MODEL = 3;
+const BASE_DELAY_MS = 8000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * Sanitiza rigorosamente o slug para evitar path traversal e caracteres inválidos.
@@ -52,11 +64,11 @@ function resolveSafeBlogFile(slug) {
  */
 function escapeHtmlText(str = "") {
   return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/&/g, "&")
+    .replace(/</g, "<")
+    .replace(/>/g, ">")
+    .replace(/"/g, """)
+    .replace(/'/g, "'");
 }
 
 /**
@@ -80,11 +92,7 @@ function sanitizeUrl(url = "") {
 }
 
 /**
- * Sanitiza o HTML retornado pelo modelo para o corpo do artigo:
- * - Remove blocos markdown ```html ... ```
- * - Remove tags perigosas (script, iframe, object, embed, form, input, meta, link, style, svg, math)
- * - Remove atributos inline de evento (on*) e javascript:/data: em href/src
- * - Mantém apenas tags editoriais seguras
+ * Sanitiza o HTML retornado pelo modelo para o corpo do artigo.
  */
 function sanitizeArticleHtml(rawHtml = "") {
   let html = String(rawHtml)
@@ -92,18 +100,11 @@ function sanitizeArticleHtml(rawHtml = "") {
     .replace(/```\s*$/i, "")
     .trim();
 
-  // Remove blocos inteiros de tags perigosas
   html = html.replace(/<(script|style|iframe|object|embed|form|textarea|select|button|svg|math|noscript)[^>]*>[\s\S]*?<\/\1>/gi, "");
-  // Remove tags self-closing perigosas
   html = html.replace(/<(script|style|iframe|object|embed|input|meta|link|base|form)[^>]*\/?>/gi, "");
-
-  // Remove atributos on* (onclick, onload, onerror, etc.)
   html = html.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-
-  // Neutraliza href/src com javascript:, vbscript: ou data:
   html = html.replace(/\s+(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*')/gi, "");
 
-  // Lista branca de tags permitidas no corpo do artigo
   const allowedTags = new Set([
     "h2", "h3", "h4", "p", "ul", "ol", "li", "strong", "em", "b", "i", "blockquote", "a", "br", "hr"
   ]);
@@ -156,6 +157,80 @@ function formatIsoDate(dateObj = new Date()) {
   return `${map.year}-${map.month}-${map.day}`;
 }
 
+async function requestGeminiWithRetry(apiKey, modelName, prompt) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const transientStatuses = new Set([429, 500, 502, 503, 504]);
+
+  for (let attempt = 1; attempt <= MAX_RETRIES_PER_MODEL; attempt++) {
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.55,
+            responseMimeType: "application/json"
+          }
+        })
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) {
+          throw new Error(`Resposta vazia do modelo ${modelName}.`);
+        }
+
+        const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+        const parsed = JSON.parse(cleanedJson);
+
+        if (!parsed.titulo || !parsed.conteudoHtml) {
+          throw new Error(`JSON inválido retornado por ${modelName} (sem título ou conteúdo).`);
+        }
+
+        console.log(`Sucesso com o modelo ${modelName} na tentativa ${attempt}.`);
+        return parsed;
+      }
+
+      const errText = await response.text();
+      const status = response.status;
+
+      // Se o modelo não existir (404), pula imediatamente para o próximo modelo da lista
+      if (status === 404) {
+        console.warn(`Modelo ${modelName} indisponível (404). Pulando para o próximo fallback...`);
+        throw new Error(`MODEL_NOT_FOUND:${status}`);
+      }
+
+      // Se for erro transitório (503, 429, 5xx), aguarda com backoff e tenta novamente
+      if (transientStatuses.has(status) && attempt < MAX_RETRIES_PER_MODEL) {
+        const jitter = Math.floor(Math.random() * 2500);
+        const waitMs = BASE_DELAY_MS * Math.pow(2, attempt - 1) + jitter;
+        console.warn(
+          `Modelo ${modelName} retornou HTTP ${status} (tentativa ${attempt}/${MAX_RETRIES_PER_MODEL}). Aguardando ${Math.round(waitMs / 1000)}s...`
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      throw new Error(`Erro na API Gemini [${modelName}] (${status}): ${errText}`);
+    } catch (err) {
+      if (String(err.message).startsWith("MODEL_NOT_FOUND:")) {
+        throw err;
+      }
+      if (attempt < MAX_RETRIES_PER_MODEL) {
+        const waitMs = BASE_DELAY_MS * attempt;
+        console.warn(
+          `Falha transitória em ${modelName} (tentativa ${attempt}/${MAX_RETRIES_PER_MODEL}): ${err.message}. Tentando novamente em ${Math.round(waitMs / 1000)}s...`
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function callGemini(pautaItem) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -168,7 +243,7 @@ Você é um redator técnico especializado em lutheria, SEO técnico e GEO (Gene
 DADOS REAIS DO NEGÓCIO (use apenas informações coerentes com estes dados, sem inventar endereços físicos de rua nem preços):
 - Marca: Joseph Medeiros — Luthier, Conserto e Restauro
 - WhatsApp: (31) 99625-5116
-- Localização: Belo Horizonte, Minas Gerais (atendimento com hora marcada em BH/Região Metropolitana, recebimento/envio de arcos e casos de outras regiões, e atendimento institucional).
+- Localização: Belo Horizonte, Minas Gerais (atendimento presencial com hora marcada em Belo Horizonte e Região Metropolitana, além de atendimento institucional).
 - Especialidades: ajuste de alma, confecção e ajuste de cavaletes (incluindo padrões franceses), pestanas e cravelhas, troca de crina e revisão estrutural de arcos, plaina de espelho, colagem de trincas, retoques de verniz e restauração para violinos, violas, violoncelos e contrabaixos (estudantes iniciantes, músicos profissionais e orquestras); instrumentos revisados e regulados, arcos, encordoamentos, breus, crina, espaleiras e estojos; fabricação artesanal e afiação de raspilhas temperadas sob medida; atendimento técnico, laudos e fornecimento para escolas de música, projetos culturais, orquestras e órgãos públicos via licitações (ME / CNPJ ativo).
 
 PAUTA ATUAL:
@@ -189,38 +264,17 @@ Responda EXCLUSIVAMENTE com um JSON válido (sem markdown fences), seguindo exat
 }
 `.trim();
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.55,
-        responseMimeType: "application/json"
-      }
-    })
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Erro na API Gemini (${response.status}): ${errText}`);
+  let lastError = null;
+  for (const modelName of MODELS_FALLBACK) {
+    try {
+      return await requestGeminiWithRetry(apiKey, modelName, prompt);
+    } catch (err) {
+      lastError = err;
+      console.warn(`Fallback acionado após falha em ${modelName}: ${err.message}`);
+    }
   }
 
-  const data = await response.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) {
-    throw new Error("Resposta da API Gemini vazia ou inesperada.");
-  }
-
-  const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
-  const parsed = JSON.parse(cleanedJson);
-
-  if (!parsed.titulo || !parsed.conteudoHtml) {
-    throw new Error("JSON retornado pela Gemini sem título ou conteúdo.");
-  }
-
-  return parsed;
+  throw new Error(`Todos os modelos falharam ao gerar o artigo. Último erro: ${lastError?.message}`);
 }
 
 function buildSchemaJson({ slug, titulo, metaDescription, categoria, isoDate, faqList }) {
@@ -282,7 +336,7 @@ function buildSchemaJson({ slug, titulo, metaDescription, categoria, isoDate, fa
 
 function buildFaqHtml(faqList = []) {
   if (!Array.isArray(faqList) || faqList.length === 0) {
-    return `<details class="faq-item"><summary>Como agendar avaliação na oficina?</summary><p>Entre em contato pelo WhatsApp (31) 99625-5116 para agendar atendimento com hora marcada em Belo Horizonte ou consultar envio e avaliação.</p></details>`;
+    return `<details class="faq-item"><summary>Como agendar avaliação na oficina?</summary><p>Entre em contato pelo WhatsApp (31) 99625-5116 para agendar atendimento com hora marcada em Belo Horizonte.</p></details>`;
   }
 
   return faqList
@@ -319,7 +373,6 @@ async function updateBlogIndex({ slug, titulo, resumoCard, categoria, dataFormat
           </article>`;
 
   const existingSection = indexHtml.slice(startIdx + startMarker.length, endIdx);
-  // Evita duplicar card do mesmo slug se reexecutado
   const filteredExisting = existingSection.replace(
     new RegExp(`\\s*<article class="card-blog">[\\s\\S]*?href="/blog/${slug}\\.html"[\\s\\S]*?</article>`, "g"),
     ""
