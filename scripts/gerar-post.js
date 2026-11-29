@@ -60,15 +60,15 @@ function resolveSafeBlogFile(slug) {
 }
 
 /**
- * Escapa texto puro para inserção segura em HTML ou JSON.
+ * Escapa texto puro para inserção segura em HTML ou JSON (usando escapes Unicode para evitar conversão ao colar).
  */
 function escapeHtmlText(str = "") {
   return String(str)
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">")
-    .replace(/"/g, """)
-    .replace(/'/g, "'");
+    .replace(/\u0026/g, "\u0026amp;")
+    .replace(/\u003C/g, "\u0026lt;")
+    .replace(/\u003E/g, "\u0026gt;")
+    .replace(/\u0022/g, "\u0026quot;")
+    .replace(/\u0027/g, "\u0026#39;");
 }
 
 /**
@@ -196,13 +196,11 @@ async function requestGeminiWithRetry(apiKey, modelName, prompt) {
       const errText = await response.text();
       const status = response.status;
 
-      // Se o modelo não existir (404), pula imediatamente para o próximo modelo da lista
       if (status === 404) {
         console.warn(`Modelo ${modelName} indisponível (404). Pulando para o próximo fallback...`);
         throw new Error(`MODEL_NOT_FOUND:${status}`);
       }
 
-      // Se for erro transitório (503, 429, 5xx), aguarda com backoff e tenta novamente
       if (transientStatuses.has(status) && attempt < MAX_RETRIES_PER_MODEL) {
         const jitter = Math.floor(Math.random() * 2500);
         const waitMs = BASE_DELAY_MS * Math.pow(2, attempt - 1) + jitter;
