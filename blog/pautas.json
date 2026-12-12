@@ -45,7 +45,8 @@
     "slug": "raspilhas-artesanais-chapa-temperada-na-lutheria",
     "categoria": "Oficina e Ferramentas",
     "pauta": "Fabricação artesanal e afiação de raspilhas de lutheria a partir de chapa metálica temperada: geometria, rebarba e precisão no trabalho em madeira",
-    "concluido": false
+    "concluido": true,
+    "publicadoEm": "2026-12-12"
   },
   {
     "slug": "manutencao-preventiva-para-escolas-de-musica-e-orquestras",
