@@ -52,7 +52,8 @@
     "slug": "manutencao-preventiva-para-escolas-de-musica-e-orquestras",
     "categoria": "Atendimento Institucional",
     "pauta": "Manutenção preventiva e corretiva de acervos de cordas para escolas de música, projetos culturais e orquestras em Belo Horizonte e MG",
-    "concluido": false
+    "concluido": true,
+    "publicadoEm": "2026-12-16"
   },
   {
     "slug": "como-contratar-luthier-em-licitacoes-e-orgaos-publicos",
